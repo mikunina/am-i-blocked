@@ -1,7 +1,9 @@
 /**
- * Temporary diagnostic edge function (key-gated).
+ * Temporary diagnostic edge function (key-gated) — v2.
  * Runs every lookup strategy from the edge POP's IP and reports raw results,
- * so we can see exactly which strategy works for which visitor region.
+ * PLUS deep HTML evidence signals (og:title, og:description, username
+ * mentions, embedded JSON markers) so the evidence rules can be tuned
+ * precisely for what datacenter shells actually serve.
  * Usage: /api/debug-ig?username=<u>&key=aib-diag-2026
  */
 
@@ -22,6 +24,12 @@ interface ProbeReport {
   ct?: string;
   body?: string;
   ogImage?: string | null;
+  ogTitle?: string | null;
+  ogDesc?: string | null;
+  pageTitle?: string | null;
+  userMentions?: number;
+  defaultAvatar?: boolean;
+  markers?: Record<string, number>;
   flags?: string[];
 }
 
@@ -31,11 +39,52 @@ function timeout(ms: number): { signal: AbortSignal; done: () => void } {
   return { signal: ctrl.signal, done: () => clearTimeout(t) };
 }
 
+function metaContent(html: string, property: string): string | null {
+  const re = new RegExp(
+    `<meta[^>]+(?:property|name)=["']${property}["'][^>]+content=["']([^"']*)["']`
+  );
+  const m = re.exec(html);
+  return m ? m[1] : null;
+}
+
+function analyzeHtml(html: string, username: string, report: ProbeReport) {
+  const ogImage = metaContent(html, "og:image");
+  report.ogImage = ogImage;
+  report.ogTitle = metaContent(html, "og:title");
+  report.ogDesc = metaContent(html, "og:description");
+  const t = /<title[^>]*>([^<]*)<\/title>/i.exec(html);
+  report.pageTitle = t ? t[1].trim() : null;
+  report.userMentions = html
+    .split(username)
+    .length - 1;
+  if (ogImage) {
+    report.defaultAvatar =
+      /static\.cdninstagram\.com\/rsrc\.php/.test(ogImage) ||
+      /\/rsrc\.php\//.test(ogImage);
+  }
+  const markers: Record<string, number> = {};
+  for (const marker of [
+    "edge_followed_by",
+    "follower_count",
+    "profile_pic_url",
+    '"username"',
+    "full_name",
+    "@type",
+    "alternateName",
+    "httpErrorPage",
+    "PolarisErrorRoot",
+  ]) {
+    const c = html.split(marker).length - 1;
+    if (c > 0) markers[marker] = c;
+  }
+  report.markers = markers;
+}
+
 async function timedFetch(
   label: string,
   url: string,
   init: RequestInit,
-  slice = 1200
+  opts: { slice?: number; analyzeUser?: string } = {}
 ): Promise<[string, ProbeReport]> {
   const t = timeout(5000);
   const started = Date.now();
@@ -44,7 +93,12 @@ async function timedFetch(
     const ms = Date.now() - started;
     const ct = res.headers.get("content-type") ?? "";
     const text = await res.text();
-    const report: ProbeReport = { status: res.status, ms, ct, body: text.slice(0, slice) };
+    const report: ProbeReport = {
+      status: res.status,
+      ms,
+      ct,
+      body: text.slice(0, opts.slice ?? 1200),
+    };
     if (ct.includes("html")) {
       const og = /<meta property="og:image" content="([^"]+)"/.exec(text);
       report.ogImage = og ? og[1] : null;
@@ -54,6 +108,7 @@ async function timedFetch(
       if (/edge_followed_by/.test(text)) flags.push("edge-followed-by");
       if (/Page Not Found/i.test(text)) flags.push("page-not-found");
       if (flags.length) report.flags = flags;
+      if (opts.analyzeUser) analyzeHtml(text, opts.analyzeUser, report);
     }
     return [label, report];
   } catch (e) {
@@ -148,7 +203,7 @@ export default async function handler(req: Request): Promise<Response> {
         "Sec-Fetch-Mode": "navigate",
         "Upgrade-Insecure-Requests": "1",
       },
-    }, 3000),
+    }, { slice: 1200, analyzeUser: u }),
     timedFetch("p1", `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}`, {
       headers: { Accept: "application/json" },
     }),
@@ -164,7 +219,6 @@ export default async function handler(req: Request): Promise<Response> {
     JSON.stringify(
       {
         username: u,
-        pop: (req.headers.get("x-nf-connection-info") ?? "unknown"),
         totalMs: Date.now() - started,
         results,
       },
