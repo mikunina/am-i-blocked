@@ -6,6 +6,7 @@ export const runtime = "nodejs";
 /**
  * TEMPORARY diagnostic endpoint — runs every lookup strategy server-side
  * (from Netlify's IPs) and reports what Instagram returns for each.
+ * Gated behind a static key: this is a maintenance probe, not a proxy.
  */
 
 const WEB_APP_ID = "936619743392459";
@@ -125,6 +126,10 @@ async function htmlPage(username: string) {
 }
 
 export async function GET(req: NextRequest) {
+  // Gated: this is a maintenance probe, not a public proxy.
+  if (req.nextUrl.searchParams.get("key") !== "aib-diag-2026") {
+    return NextResponse.json({ status: "not_found" }, { status: 404 });
+  }
   const raw = req.nextUrl.searchParams.get("username") || "instagram";
   const [w1, w2, fsA, fsB, ui, html] = await Promise.all([
     profileInfo("www", raw),
