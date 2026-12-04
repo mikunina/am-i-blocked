@@ -1,15 +1,15 @@
 /**
- * Temporary diagnostic edge function (key-gated) — v7.
+ * Temporary diagnostic edge function (key-gated) — v8.
  * Two modes:
  *   ?mode=lookup  → calls the REAL /api/check engine end-to-end (fresh=1,
  *                   no cache) and reports the verdict + profile + winning
  *                   strategy ("via"). Use this to verify what users get.
  *   default       → runs every strategy raw from the edge POP's IP and
  *                   reports status/body/HTML evidence signals, including
- *                   the v7 probes (Android WebView pair, topsearch, the
+ *                   the v7/v8 probes (Android WebView pair, topsearch, the
  *                   profile GraphQL doc_id 7663723823674585, data-sjs
  *                   markers, Googlebot UA, Google Translate proxy, Bing
- *                   RSS, mirror viewers).
+ *                   RSS with IG-item counting, mirror viewers).
  * Usage: /api/debug-ig?username=<u>&key=aib-diag-2026[&mode=lookup]
  */
 
@@ -246,14 +246,23 @@ async function bingSearchProbe(u: string): Promise<[string, ProbeReport]> {
       `^https?:\\/\\/(?:www\\.)?instagram\\.com/${u.replace(/[.]/g, "\\.")}/?(?:[?#].*)?$`,
       "i"
     );
+    const igLinkRe = /^https?:\/\/(?:www\.)?instagram\.com\//i;
+    let igItems = 0;
     for (const item of xml.split(/<item>/).slice(1)) {
       const link = (/<link>([\s\S]*?)<\/link>/.exec(item)?.[1] ?? "").trim();
-      if (!linkRe.test(link)) continue;
+      const title = (/<title>([\s\S]*?)<\/title>/.exec(item)?.[1] ?? "").trim();
+      if (!igLinkRe.test(link)) continue;
+      igItems++;
+      const matched =
+        linkRe.test(link) ||
+        title.toLowerCase().includes(`(@${u.toLowerCase()})`);
+      if (!matched) continue;
       report.exact = link;
-      report.body = item.slice(0, 1000);
+      report.body = item.slice(0, 1200);
       report.flags = ["bing-item-match"];
       break;
     }
+    report.users = igItems;
     return ["brs", report];
   } catch (e) {
     return [
