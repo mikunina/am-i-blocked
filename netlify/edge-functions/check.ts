@@ -1,7 +1,7 @@
 /**
- * "Am I Blocked?" — verdict engine v6, running as a Netlify EDGE function.
+ * "Am I Blocked?" — verdict engine v7, running as a Netlify EDGE function.
  *
- * v6 changelog — built after Instagram's September 2026 login wall:
+ * v7 changelog — built after Instagram's September 2026 login wall:
  *
  *  WHAT BROKE (measured in production via /api/debug-ig):
  *   - web_profile_info with the desktop web app-id (936619743392459) is
@@ -11,26 +11,35 @@
  *   - fbsearch doc_id 26347858941511777 → 401/403.
  *   - usernameinfo → 200 {"status":"fail"} (fake-success wall).
  *   - profile HTML → generic React shell without og:/ld+json data.
- *   - v5 Android WebView pair → 404 HTML shells from Netlify POP IPs
+ *   - Android WebView pair (v5/v6) → 404 HTML shells from Netlify POP IPs
  *     (the pair works on residential IPs, but POP IPs are datacenter).
  *   - public CORS proxies (allorigins/codetabs) → 522/timeouts; corsproxy
  *     now requires a paid key.
+ *   - Google Translate proxy (v6) → 400 from POP IPs (Google abuse gate).
  *
  *  WHAT STILL WORKS (per the scraping community, verified Sep/Oct 2026):
  *   1. web_profile_info with the PAIR X-IG-App-ID 3419628305025917 +
- *      Instagram-Android-WebView user agent — works logged out from
- *      RESIDENTIAL IPs (kept in the chain for POPs that pass).
+ *      Instagram-Android-WebView user agent — app-id and UA are validated
+ *      as a pair; changing one gives 400 "useragent mismatch". Works on
+ *      both i.instagram.com and www.instagram.com, logged out (from
+ *      RESIDENTIAL IPs; kept in the chain for POPs that pass).
  *   2. POST /graphql/query with doc_id 7663723823674585 +
  *      variables {"id":"<pk>","render_surface":"PROFILE"} + X-FB-LSD —
- *      needs the numeric user pk, which fbsearch / topsearch provide.
+ *      still answers without a session; needs the numeric user pk, which
+ *      fbsearch / topsearch provide.
  *   3. /web/search/topsearch/ (blended search) — one more pk + avatar source.
  *   4. Profile HTML <script type="application/json" data-sjs> payloads
  *      containing xig_user_by_username — the current embedded-data path.
  *   5. A Googlebot-UA variant of the profile page (SEO meta tags).
- *   6. (v6) GOOGLE TRANSLATE PROXY — translate.goog mirrors instagram.com
+ *   6. (v7) GOOGLE TRANSLATE PROXY — translate.goog mirrors instagram.com
  *      fetched by Google's own crawler (SEO-rendered meta tags with the
- *      full counts + avatar). We only talk to Google, never to Instagram,
- *      so Instagram's datacenter-IP walls don't apply.
+ *      full counts + avatar). We only talk to Google, never to Instagram.
+ *   7. (v7) BING SEARCH INDEX — Bing's format=rss SERP mirrors IG profile
+ *      snippets ("N Followers, M Following, K Posts - Name (@user)") with
+ *      the exact profile link. Bingbot is welcomed by Instagram, so this
+ *      vantage is free, IP-independent and touches no IG endpoint.
+ *   8. (v7) mirror viewers (imginn / pixwox) — sites running their own
+ *      logged-in session pools; used as positive-only avatar/count sources.
  *
  *  SPARSE RESULTS: a "found" with zero counters is kept and enriched by
  *  the profile-GraphQL call as soon as a pk is known — this fixes the
@@ -50,17 +59,19 @@
  *
  * Chain (first rich found wins; sparse founds are enriched; clean JSON
  * negatives win immediately):
- *   1-2.  web_profile_info — ANDROID WEBVIEW PAIR (i + www)   ← v5 primary
- *   3.    GOOGLE TRANSLATE PROXY (translate.goog)              ← v6 primary
- *   4-5.  web_profile_info — desktop pair (kept, some POPs pass)
- *   6.    usernameinfo (mobile surface)
- *   7-8.  fbsearch doc_id (app / web styles) — also captures pk
- *   9.    topsearch blended search — also captures pk
- *   10.   profile GraphQL doc_id 7663723823674585 (needs pk)
- *   11-12. profile HTML (browser UA + Googlebot UA) with data-sjs parsing
- *   13.   r.jina.ai rendered page (Jina's own IP pool, positive-only)
- *   14-17. public CORS proxies → web_profile_info (independent egress IPs)
- *   18.   late profile-GraphQL enrichment when a pk arrived late
+ *   1-2.  web_profile_info — Android WebView pair (i + www)
+ *   3.    BING SEARCH INDEX (format=rss, positive-only)        ← v7
+ *   4.    GOOGLE TRANSLATE PROXY (translate.goog)
+ *   5-6.  web_profile_info — desktop pair (kept, some POPs pass)
+ *   7.    usernameinfo (mobile surface)
+ *   8-9.  fbsearch doc_id (app / web styles) — also captures pk
+ *   10.   topsearch blended search — also captures pk
+ *   11.   profile GraphQL doc_id 7663723823674585 (needs pk)
+ *   12-13. mirror viewers imginn / pixwox (positive-only)      ← v7
+ *   14-15. profile HTML (browser UA + Googlebot UA) with data-sjs parsing
+ *   16.   r.jina.ai rendered page (positive-only)
+ *   17-20. public CORS proxies → web_profile_info
+ *   21.   late profile-GraphQL enrichment when a pk arrived late
  */
 
 const IG_APP_ID_DESKTOP = "936619743392459";
@@ -229,7 +240,14 @@ function decodeEntities(s: string): string {
     .replace(/&#0?39;/g, "'")
     .replace(/&#x2022;/gi, "•")
     .replace(/&#40;/g, "(")
-    .replace(/&#41;/g, ")");
+    .replace(/&#41;/g, ")")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) =>
+      String.fromCodePoint(parseInt(h, 16))
+    )
+    .replace(/&#(\d+);/g, (_, d) =>
+      String.fromCodePoint(parseInt(d, 10))
+    )
+    .replace(/&apos;/g, "'");
 }
 
 /** Undo the escaping Instagram uses inside embedded JSON strings. */
@@ -747,11 +765,11 @@ async function probeProfileGraphQL(
 }
 
 /* ------------------------------------------------------------------ */
-/* Strategy 3 (v6): profile page through Google's translate proxy —    */
-/* Google's crawler gets the SEO-rendered page (og: meta tags with the */
-/* counts + avatar, data-sjs payloads); we parse the same evidence.     */
-/* Google's own 404 crawl is trusted as a negative; Google's abuse wall */
-/* (sorry page) is treated as inconclusive.                            */
+/* Strategy 4 (v7 position): profile page through Google's translate   */
+/* proxy — Google's crawler gets the SEO-rendered page (og: meta tags  */
+/* with the counts + avatar, data-sjs payloads); we parse the same     */
+/* evidence. Google's own 404 crawl is trusted as a negative; Google's */
+/* abuse wall (sorry page / 400) is treated as inconclusive.           */
 /* ------------------------------------------------------------------ */
 
 async function probeGoogleTranslate(
@@ -797,11 +815,11 @@ async function probeGoogleTranslate(
 }
 
 /* ------------------------------------------------------------------ */
-/* Strategies 11-12: profile HTML — evidence-graded                    */
+/* Strategies 14-15: profile HTML — evidence-graded                    */
 /*                                                                     */
 /* The generic datacenter shell carries a default og:image for ANY     */
 /* path, so bare og:image is NOT evidence. Only per-user data counts.  */
-/* v6 adds the data-sjs JSON payloads (xig_user_by_username) as the    */
+/* v7 adds the data-sjs JSON payloads (xig_user_by_username) as the    */
 /* strongest HTML evidence, plus a Googlebot-UA variant of this probe. */
 /* ------------------------------------------------------------------ */
 
@@ -876,7 +894,7 @@ function profileFromHtmlEvidence(
   html: string,
   viaPrefix: string
 ): Probe {
-  // Evidence 0 (v6): embedded data-sjs JSON naming the exact user with real
+  // Evidence 0 (v7): embedded data-sjs JSON naming the exact user with real
   // counters — the strongest page-level evidence in 2026.
   const embedded = extractEmbeddedUser(html, username);
   if (embedded) {
@@ -1087,7 +1105,7 @@ async function probeHtml(
 }
 
 /* ------------------------------------------------------------------ */
-/* Strategies 13-17: renderer + public CORS proxies (positive-only —   */
+/* Strategies 16-20: renderer + public CORS proxies (positive-only —   */
 /* never a negative verdict; only an explicit found is trusted)        */
 /* ------------------------------------------------------------------ */
 
@@ -1199,6 +1217,158 @@ async function probeViaProxy(
 }
 
 /* ------------------------------------------------------------------ */
+/* Strategies (v7): search-index + mirror-viewer vantage points —      */
+/* all positive-only; none of them can issue a trusted negative.       */
+/* ------------------------------------------------------------------ */
+
+/** Bing titles look like "Name (@user) • Instagram photos and videos" or
+ *  "Name (@user) on Instagram: ..." — keep only the part before the handle. */
+function fullNameFromSearchTitle(title: string, username: string): string {
+  let s = title
+    .replace(/\s*[•·]\s*Instagram[\s\S]*$/i, "")
+    .replace(/\s+on\s+Instagram[\s\S]*$/i, "")
+    .trim();
+  const idx = s.toLowerCase().indexOf(`(@${username.toLowerCase()})`);
+  if (idx > 0) return s.slice(0, idx).trim();
+  const m = /\s*\(@[A-Za-z0-9._]+\)\s*$/.exec(s);
+  if (m) s = s.slice(0, m.index).trim();
+  return s;
+}
+
+/**
+ * Bing SERP (format=rss) — the strongest free vantage point left: Bingbot
+ * crawls profiles, Instagram welcomes it, and the RSS snippet carries the
+ * exact og:description triplet "N Followers, M Following, K Posts". The
+ * result must match the requested username EXACTLY (profile link), so a
+ * same-name celebrity result is never confused with the target. A missing
+ * or shuffled result set proves nothing → inconclusive, never not_found.
+ */
+async function probeBingSearch(username: string, budgetMs: number): Promise<Probe> {
+  const t = timeout(budgetMs);
+  const linkRe = new RegExp(
+    `^https?:\\/\\/(?:www\\.)?instagram\\.com/${username.replace(/[.]/g, "\\.")}/?(?:[?#].*)?$`,
+    "i"
+  );
+  try {
+    const queries = [
+      `site%3Ainstagram.com+${encodeURIComponent(username)}`,
+      `${encodeURIComponent(username)}+instagram`,
+    ];
+    for (const q of queries) {
+      const res = await fetch(
+        `https://www.bing.com/search?q=${q}&format=rss&count=20&setmkt=en-US&setlang=en`,
+        {
+          headers: {
+            "User-Agent": CHROME_UA,
+            Accept: "application/rss+xml, application/xml, text/xml, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+          },
+          signal: t.signal,
+        }
+      );
+      if (!res.ok) continue;
+      const xml = await res.text();
+      if (!/<item>/.test(xml)) continue;
+      for (const item of xml.split(/<item>/).slice(1)) {
+        const link = (/<link>([\s\S]*?)<\/link>/.exec(item)?.[1] ?? "").trim();
+        if (!linkRe.test(link)) continue;
+        const title = decodeEntities(
+          (/<title>([\s\S]*?)<\/title>/.exec(item)?.[1] ?? "").trim()
+        );
+        const desc = decodeEntities(
+          (/<description>([\s\S]*?)<\/description>/.exec(item)?.[1] ?? "").trim()
+        );
+        const fp = FOLLOWER_PATTERN.exec(`${desc}\n${title}`);
+        if (!fp) continue;
+        const profile: IgProfile = {
+          username,
+          fullName: fullNameFromSearchTitle(title, username),
+          biography: "",
+          avatar: null,
+          isPrivate: false,
+          isVerified: false,
+          followers: parseSocialNum(fp[1]),
+          following: parseSocialNum(fp[2]),
+          posts: parseSocialNum(fp[3]),
+          externalUrl: null,
+          category: null,
+        };
+        return {
+          kind: "found",
+          profile,
+          rich: profileRichness(profile) >= 4,
+          via: "bing-rss",
+        };
+      }
+    }
+    return { kind: "inconclusive" };
+  } catch {
+    return { kind: "inconclusive" };
+  } finally {
+    t.done();
+  }
+}
+
+/**
+ * Mirror viewers (imginn / pixwox) run their own logged-in Instagram
+ * session pools behind Cloudflare. When reachable they carry a real
+ * avatar and cached counts. Positive-only; a 403 wall proves nothing.
+ */
+async function probeMirrorViewer(
+  name: string,
+  url: string,
+  username: string,
+  budgetMs: number
+): Promise<Probe> {
+  const t = timeout(budgetMs);
+  try {
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent": CHROME_UA,
+        Accept: "text/html,application/xhtml+xml",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+      signal: t.signal,
+    });
+    if (!res.ok) return { kind: "blocked", rich: false };
+    const html = await res.text();
+    if (!html.toLowerCase().includes(username.toLowerCase())) {
+      return { kind: "blocked", rich: false };
+    }
+    const fp = FOLLOWER_PATTERN.exec(html);
+    const picM =
+      /["'(](https?:\/\/[^"'()\s]*scontent[^"'()\s]*)["')]/.exec(html) ??
+      /["'(](https?:\/\/[^"'()\s]*cdninstagram\.com[^"'()\s]*)["')]/.exec(html);
+    const ogImage = metaContent(html, "og:image");
+    const avatar = cleanAvatar(picM?.[1] ?? ogImage);
+    if (!fp && !avatar) return { kind: "blocked", rich: false };
+    const profile: IgProfile = {
+      username,
+      fullName: fullNameFromOgTitle(metaContent(html, "og:title") ?? "", username),
+      biography: "",
+      avatar,
+      isPrivate: false,
+      isVerified: false,
+      followers: fp ? parseSocialNum(fp[1]) : 0,
+      following: fp ? parseSocialNum(fp[2]) : 0,
+      posts: fp ? parseSocialNum(fp[3]) : 0,
+      externalUrl: null,
+      category: null,
+    };
+    return {
+      kind: "found",
+      profile,
+      rich: profileRichness(profile) >= 4,
+      via: `mirror:${name}`,
+    };
+  } catch {
+    return { kind: "inconclusive" };
+  } finally {
+    t.done();
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Orchestration — first rich found wins; sparse founds are kept and   */
 /* enriched by later strategies; clean JSON negatives win immediately. */
 /* ------------------------------------------------------------------ */
@@ -1238,15 +1408,23 @@ async function lookup(username: string): Promise<Probe> {
     if (final) return final;
   }
 
-  // 3: Google's own crawl of the profile page via translate.goog — the
-  // strongest vantage point left when Instagram walls our POP IPs.
+  // 3: Bing's search index — a free vantage point that never touches
+  // Instagram directly (positive-only; can never say not_found).
+  if (budget() > 1800) {
+    const p = await probeBingSearch(username, budget());
+    const final = consider(p);
+    if (final) return final;
+  }
+
+  // 4: Google's own crawl of the profile page via translate.goog —
+  // works wherever Google's abuse gate allows the POP IP through.
   if (budget() > 1800) {
     const p = await probeGoogleTranslate(username, budget());
     const final = consider(p);
     if (final) return final;
   }
 
-  // 4-5: classic desktop pair (kept — some POPs still serve it).
+  // 5-6: classic desktop pair (kept — some POPs still serve it).
   for (const host of ["www.instagram.com", "i.instagram.com"] as const) {
     if (budget() <= 1500) break;
     const p = await probeWebProfileInfo(host, username, budget());
@@ -1254,14 +1432,14 @@ async function lookup(username: string): Promise<Probe> {
     if (final) return final;
   }
 
-  // 6: mobile API surface (different throttle pool).
+  // 7: mobile API surface (different throttle pool).
   if (budget() > 1500) {
     const p = await probeUsernameInfo(username, budget());
     const final = consider(p);
     if (final) return final;
   }
 
-  // 7-8: anonymous GraphQL search, two request styles. The app style often
+  // 8-9: anonymous GraphQL search, two request styles. The app style often
   // answers with a per-window rate limit (401) — worth one quick retry.
   for (const style of ["app", "web"] as const) {
     if (budget() <= 1500) break;
@@ -1274,14 +1452,14 @@ async function lookup(username: string): Promise<Probe> {
     if (final) return final;
   }
 
-  // 9: topsearch blended search (captures pk, sometimes full counts).
+  // 10: topsearch blended search (captures pk, sometimes full counts).
   if (budget() > 1500) {
     const p = await probeTopSearch(username, budget());
     const final = consider(p);
     if (final) return final;
   }
 
-  // 10: profile GraphQL enrichment — the moment we hold a pk and only a
+  // 11: profile GraphQL enrichment — the moment we hold a pk and only a
   // sparse best, this documented-as-working call fills the counters in.
   if (pk && best && budget() > 2000) {
     const p = await probeProfileGraphQL(pk, username, budget());
@@ -1289,7 +1467,30 @@ async function lookup(username: string): Promise<Probe> {
     if (final) return final;
   }
 
-  // 11-12: HTML evidence — browser UA first, then Googlebot UA; per-user
+  // 12-13: mirror viewers with their own logged-in session pools (positive-
+  // only — their 403 walls never issue a verdict).
+  if (budget() > 1500) {
+    const p = await probeMirrorViewer(
+      "imginn",
+      `https://imginn.com/${encodeURIComponent(username)}/`,
+      username,
+      budget()
+    );
+    const final = consider(p);
+    if (final) return final;
+  }
+  if (budget() > 1500) {
+    const p = await probeMirrorViewer(
+      "pixwox",
+      `https://www.pixwox.com/profile/${encodeURIComponent(username)}/`,
+      username,
+      budget()
+    );
+    const final = consider(p);
+    if (final) return final;
+  }
+
+  // 14-15: HTML evidence — browser UA first, then Googlebot UA; per-user
   // data only (see evidence rules above).
   if (budget() > 1500) {
     const p = await probeHtml(username, budget(), CHROME_UA, "html");
@@ -1302,14 +1503,14 @@ async function lookup(username: string): Promise<Probe> {
     if (final) return final;
   }
 
-  // 13: r.jina.ai — renders from Jina's own IP pool (positive-only).
+  // 16: r.jina.ai — renders from Jina's own IP pool (positive-only).
   if (budget() > 1800) {
     const p = await probeViaJina(username, budget());
     const final = consider(p);
     if (final) return final;
   }
 
-  // 14-17: public proxies as the last net (positive-only). The /get variant
+  // 17-20: public proxies as the last net (positive-only). The /get variant
   // of allorigins wraps the payload in JSON and is sometimes more reliable
   // than the raw one; corsproxy.io adds another independent egress IP.
   const proxies: Array<[string, string, boolean]> = [
@@ -1325,7 +1526,7 @@ async function lookup(username: string): Promise<Probe> {
     if (final) return final;
   }
 
-  // 18: late enrichment — a pk arrived from a late probe but the best
+  // 21: late enrichment — a pk arrived from a late probe but the best
   // profile is still sparse. One last documented-as-working call.
   if (pk && best && bestScore < 4 && budget() > 2000) {
     const p = await probeProfileGraphQL(pk, username, budget());

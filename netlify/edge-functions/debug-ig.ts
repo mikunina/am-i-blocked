@@ -1,14 +1,15 @@
 /**
- * Temporary diagnostic edge function (key-gated) — v6.
+ * Temporary diagnostic edge function (key-gated) — v7.
  * Two modes:
  *   ?mode=lookup  → calls the REAL /api/check engine end-to-end (fresh=1,
  *                   no cache) and reports the verdict + profile + winning
  *                   strategy ("via"). Use this to verify what users get.
  *   default       → runs every strategy raw from the edge POP's IP and
  *                   reports status/body/HTML evidence signals, including
- *                   the v6 probes (Android WebView pair, topsearch, the
+ *                   the v7 probes (Android WebView pair, topsearch, the
  *                   profile GraphQL doc_id 7663723823674585, data-sjs
- *                   markers, Googlebot UA, Google Translate proxy).
+ *                   markers, Googlebot UA, Google Translate proxy, Bing
+ *                   RSS, mirror viewers).
  * Usage: /api/debug-ig?username=<u>&key=aib-diag-2026[&mode=lookup]
  */
 
@@ -88,6 +89,7 @@ function analyzeHtml(html: string, username: string, report: ProbeReport) {
     "alternateName",
     "xig_user_by_username",
     "data-sjs",
+    "scontent",
     "httpErrorPage",
     "PolarisErrorRoot",
   ]) {
@@ -209,6 +211,53 @@ async function topSearchProbe(
   } catch (e) {
     return [
       "ts",
+      { status: "error", ms: Date.now() - started, body: String(e).slice(0, 300) },
+    ];
+  } finally {
+    t.done();
+  }
+}
+
+/** Bing RSS probe — parsed so a matching IG item is visible directly. */
+async function bingSearchProbe(u: string): Promise<[string, ProbeReport]> {
+  const t = timeout(8000);
+  const started = Date.now();
+  try {
+    const res = await fetch(
+      `https://www.bing.com/search?q=site%3Ainstagram.com+${encodeURIComponent(u)}&format=rss&count=20&setmkt=en-US&setlang=en`,
+      {
+        headers: {
+          "User-Agent": CHROME_UA,
+          Accept: "application/rss+xml, application/xml, text/xml, */*",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+        signal: t.signal,
+      }
+    );
+    const ms = Date.now() - started;
+    const xml = await res.text();
+    const report: ProbeReport = {
+      status: res.status,
+      ms,
+      ct: res.headers.get("content-type") ?? "",
+      body: xml.slice(0, 400),
+    };
+    const linkRe = new RegExp(
+      `^https?:\\/\\/(?:www\\.)?instagram\\.com/${u.replace(/[.]/g, "\\.")}/?(?:[?#].*)?$`,
+      "i"
+    );
+    for (const item of xml.split(/<item>/).slice(1)) {
+      const link = (/<link>([\s\S]*?)<\/link>/.exec(item)?.[1] ?? "").trim();
+      if (!linkRe.test(link)) continue;
+      report.exact = link;
+      report.body = item.slice(0, 1000);
+      report.flags = ["bing-item-match"];
+      break;
+    }
+    return ["brs", report];
+  } catch (e) {
+    return [
+      "brs",
       { status: "error", ms: Date.now() - started, body: String(e).slice(0, 300) },
     ];
   } finally {
@@ -397,6 +446,21 @@ export default async function handler(req: Request): Promise<Response> {
         "Accept-Language": "en-US,en;q=0.9",
       },
     }),
+    bingSearchProbe(u),
+    timedFetch("im", `https://imginn.com/${encodeURIComponent(u)}/`, {
+      headers: {
+        "User-Agent": CHROME_UA,
+        Accept: "text/html,application/xhtml+xml",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+    }, { slice: 900, analyzeUser: u }),
+    timedFetch("px", `https://www.pixwox.com/profile/${encodeURIComponent(u)}/`, {
+      headers: {
+        "User-Agent": CHROME_UA,
+        Accept: "text/html,application/xhtml+xml",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+    }, { slice: 900, analyzeUser: u }),
     timedFetch("p1", `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}`, {
       headers: { Accept: "application/json" },
     }),
