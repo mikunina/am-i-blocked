@@ -1,14 +1,14 @@
 /**
- * Temporary diagnostic edge function (key-gated) — v5.
+ * Temporary diagnostic edge function (key-gated) — v6.
  * Two modes:
  *   ?mode=lookup  → calls the REAL /api/check engine end-to-end (fresh=1,
  *                   no cache) and reports the verdict + profile + winning
  *                   strategy ("via"). Use this to verify what users get.
  *   default       → runs every strategy raw from the edge POP's IP and
  *                   reports status/body/HTML evidence signals, including
- *                   the v5 probes (Android WebView pair, topsearch, the
+ *                   the v6 probes (Android WebView pair, topsearch, the
  *                   profile GraphQL doc_id 7663723823674585, data-sjs
- *                   markers, Googlebot UA).
+ *                   markers, Googlebot UA, Google Translate proxy).
  * Usage: /api/debug-ig?username=<u>&key=aib-diag-2026[&mode=lookup]
  */
 
@@ -26,6 +26,7 @@ const GOOGLEBOT_UA =
   "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
 const FBSEARCH_DOC_ID = "26347858941511777";
 const PROFILE_GRAPHQL_DOC_ID = "7663723823674585";
+const GOOGLE_TRANSLATE_BASE = "https://www-instagram-com.translate.goog";
 
 const DIAG_KEY = "aib-diag-2026";
 
@@ -382,6 +383,20 @@ export default async function handler(req: Request): Promise<Response> {
         From: "googlebot(at)googlebot.com",
       },
     }, { slice: 900, analyzeUser: u }),
+    timedFetch("gt", `${GOOGLE_TRANSLATE_BASE}/${encodeURIComponent(u)}/?_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en`, {
+      headers: {
+        "User-Agent": CHROME_UA,
+        Accept: "text/html,application/xhtml+xml",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+    }, { slice: 900, analyzeUser: u }),
+    timedFetch("gta", `${GOOGLE_TRANSLATE_BASE}/api/v1/users/web_profile_info/?username=${encodeURIComponent(u)}&_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en`, {
+      headers: {
+        "User-Agent": CHROME_UA,
+        Accept: "application/json",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+    }),
     timedFetch("p1", `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}`, {
       headers: { Accept: "application/json" },
     }),
