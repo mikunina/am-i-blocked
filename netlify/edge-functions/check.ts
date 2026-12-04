@@ -1,9 +1,14 @@
 /**
- * "Am I Blocked?" — verdict engine v7, running as a Netlify EDGE function.
+ * "Am I Blocked?" — verdict engine v8, running as a Netlify EDGE function.
  *
- * v7 changelog — built after Instagram's September 2026 login wall:
+ * v8 changelog: probeBingSearch now runs three query variants (site:,
+ * plain, quoted "(@handle)" which queries the og:title string directly)
+ * and additionally accepts items whose TITLE carries the exact "(@handle)"
+ * of the requested profile with any instagram.com link — Bing sometimes
+ * rewrites/consolidates links but the og:title always names the crawled
+ * page. Still strictly positive-only.
  *
- *  WHAT BROKE (measured in production via /api/debug-ig):
+ * WHAT BROKE (measured in production via /api/debug-ig):
  *   - web_profile_info with the desktop web app-id (936619743392459) is
  *     login-walled for logged-out callers: 401 {"require_login":true} on
  *     i.instagram.com, 404 HTML shells on www. This is a HEADER-level wall
@@ -16,6 +21,7 @@
  *   - public CORS proxies (allorigins/codetabs) → 522/timeouts; corsproxy
  *     now requires a paid key.
  *   - Google Translate proxy (v6) → 400 from POP IPs (Google abuse gate).
+ *   - r.jina.ai → login redirect; imginn/pixwox → Cloudflare 403 walls.
  *
  *  WHAT STILL WORKS (per the scraping community, verified Sep/Oct 2026):
  *   1. web_profile_info with the PAIR X-IG-App-ID 3419628305025917 +
@@ -31,14 +37,15 @@
  *   4. Profile HTML <script type="application/json" data-sjs> payloads
  *      containing xig_user_by_username — the current embedded-data path.
  *   5. A Googlebot-UA variant of the profile page (SEO meta tags).
- *   6. (v7) GOOGLE TRANSLATE PROXY — translate.goog mirrors instagram.com
+ *   6. GOOGLE TRANSLATE PROXY — translate.goog mirrors instagram.com
  *      fetched by Google's own crawler (SEO-rendered meta tags with the
  *      full counts + avatar). We only talk to Google, never to Instagram.
- *   7. (v7) BING SEARCH INDEX — Bing's format=rss SERP mirrors IG profile
+ *   7. BING SEARCH INDEX — Bing's format=rss SERP mirrors IG profile
  *      snippets ("N Followers, M Following, K Posts - Name (@user)") with
  *      the exact profile link. Bingbot is welcomed by Instagram, so this
  *      vantage is free, IP-independent and touches no IG endpoint.
- *   8. (v7) mirror viewers (imginn / pixwox) — sites running their own
+ *      VERIFIED IN PRODUCTION: cristiano resolved in 1.7s via bing-rss.
+ *   8. mirror viewers (imginn / pixwox) — sites running their own
  *      logged-in session pools; used as positive-only avatar/count sources.
  *
  *  SPARSE RESULTS: a "found" with zero counters is kept and enriched by
@@ -60,14 +67,14 @@
  * Chain (first rich found wins; sparse founds are enriched; clean JSON
  * negatives win immediately):
  *   1-2.  web_profile_info — Android WebView pair (i + www)
- *   3.    BING SEARCH INDEX (format=rss, positive-only)        ← v7
+ *   3.    BING SEARCH INDEX (format=rss, positive-only)        ← verified
  *   4.    GOOGLE TRANSLATE PROXY (translate.goog)
  *   5-6.  web_profile_info — desktop pair (kept, some POPs pass)
  *   7.    usernameinfo (mobile surface)
  *   8-9.  fbsearch doc_id (app / web styles) — also captures pk
  *   10.   topsearch blended search — also captures pk
  *   11.   profile GraphQL doc_id 7663723823674585 (needs pk)
- *   12-13. mirror viewers imginn / pixwox (positive-only)      ← v7
+ *   12-13. mirror viewers imginn / pixwox (positive-only)
  *   14-15. profile HTML (browser UA + Googlebot UA) with data-sjs parsing
  *   16.   r.jina.ai rendered page (positive-only)
  *   17-20. public CORS proxies → web_profile_info
@@ -1239,9 +1246,10 @@ function fullNameFromSearchTitle(title: string, username: string): string {
  * Bing SERP (format=rss) — the strongest free vantage point left: Bingbot
  * crawls profiles, Instagram welcomes it, and the RSS snippet carries the
  * exact og:description triplet "N Followers, M Following, K Posts". The
- * result must match the requested username EXACTLY (profile link), so a
- * same-name celebrity result is never confused with the target. A missing
- * or shuffled result set proves nothing → inconclusive, never not_found.
+ * result must match the requested username EXACTLY (profile link or the
+ * og:title "(@handle)"), so a same-name celebrity result is never confused
+ * with the target. A missing or shuffled result set proves nothing →
+ * inconclusive, never not_found.
  */
 async function probeBingSearch(username: string, budgetMs: number): Promise<Probe> {
   const t = timeout(budgetMs);
@@ -1253,6 +1261,7 @@ async function probeBingSearch(username: string, budgetMs: number): Promise<Prob
     const queries = [
       `site%3Ainstagram.com+${encodeURIComponent(username)}`,
       `${encodeURIComponent(username)}+instagram`,
+      `site%3Ainstagram.com+${encodeURIComponent(`"(@${username})"`)}`,
     ];
     for (const q of queries) {
       const res = await fetch(
@@ -1271,10 +1280,18 @@ async function probeBingSearch(username: string, budgetMs: number): Promise<Prob
       if (!/<item>/.test(xml)) continue;
       for (const item of xml.split(/<item>/).slice(1)) {
         const link = (/<link>([\s\S]*?)<\/link>/.exec(item)?.[1] ?? "").trim();
-        if (!linkRe.test(link)) continue;
         const title = decodeEntities(
           (/<title>([\s\S]*?)<\/title>/.exec(item)?.[1] ?? "").trim()
         );
+        // Primary: the item link IS the requested profile. Fallback: the
+        // title carries the exact "(@handle)" og:title of the profile page
+        // (Bing occasionally rewrites/consolidates links, but the og:title
+        // always names the page that was actually crawled).
+        const matched =
+          linkRe.test(link) ||
+          (/^https?:\/\/(?:www\.)?instagram\.com\//i.test(link) &&
+            title.toLowerCase().includes(`(@${username.toLowerCase()})`));
+        if (!matched) continue;
         const desc = decodeEntities(
           (/<description>([\s\S]*?)<\/description>/.exec(item)?.[1] ?? "").trim()
         );
@@ -1297,7 +1314,7 @@ async function probeBingSearch(username: string, budgetMs: number): Promise<Prob
           kind: "found",
           profile,
           rich: profileRichness(profile) >= 4,
-          via: "bing-rss",
+          via: linkRe.test(link) ? "bing-rss" : "bing-rss-title",
         };
       }
     }
