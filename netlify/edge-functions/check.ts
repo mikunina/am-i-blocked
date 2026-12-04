@@ -27,8 +27,10 @@
  *   4. fbsearch doc_id via graphql     — anonymous search (app style)
  *   5. fbsearch (web headers)          — same query, browser style
  *   6. profile HTML og/ld+json/embedded JSON — evidence-graded
- *   7. allorigins proxy → web_profile_info
- *   8. codetabs proxy → web_profile_info
+ *   7. r.jina.ai rendered page         — Jina's own IP pool, positive-only
+ *   8. allorigins proxy → web_profile_info
+ *   9. codetabs proxy → web_profile_info
+ *  10. allorigins /get + corsproxy.io  — two more independent egress IPs
  */
 
 const IG_APP_ID = "936619743392459";
@@ -40,7 +42,7 @@ const ANDROID_UA =
   "Instagram 275.0.0.27.98 Android (33/13; 280dpi; 720x1423; Xiaomi; Redmi 7; onclite; qcom; en_US; 458229237)";
 const FBSEARCH_DOC_ID = "26347858941511777";
 
-const GLOBAL_BUDGET_MS = 9200;
+const GLOBAL_BUDGET_MS = 10200;
 const POSITIVE_TTL_MS = 5 * 60 * 1000;
 const NEGATIVE_TTL_MS = 45 * 1000;
 
@@ -61,7 +63,7 @@ interface IgProfile {
 type CheckStatus = "found" | "not_found" | "invalid" | "rate_limited" | "error";
 
 type CachedPayload =
-  | { status: "found"; profile: IgProfile }
+  | { status: "found"; profile: IgProfile; via?: string }
   | { status: "not_found" }
   | { status: "rate_limited"; message: string };
 
@@ -171,7 +173,48 @@ function decodeEntities(s: string): string {
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
-    .replace(/&#0?39;/g, "'");
+    .replace(/&#0?39;/g, "'")
+    .replace(/&#x2022;/gi, "•")
+    .replace(/&#40;/g, "(")
+    .replace(/&#41;/g, ")");
+}
+
+/** Undo the escaping Instagram uses inside embedded JSON strings. */
+function unescapeJsonString(s: string): string {
+  return s
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) =>
+      String.fromCharCode(parseInt(h, 16))
+    )
+    .replace(/\\(["\\/])/g, "$1")
+    .replace(/\\n/g, "\n");
+}
+
+/**
+ * Extract (and really parse) the schema.org ld+json block that describes a
+ * Person. Instagram pages can carry several ld+json blocks; we want the one
+ * with "@type":"Person" so name/description/image survive. If no block is
+ * parseable but the Person marker exists, return a regex-only sentinel so
+ * the caller can still fall back to attribute-level regexes.
+ */
+function parseLdPerson(html: string): Record<string, unknown> | null {
+  const re = /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    try {
+      const parsed: unknown = JSON.parse(m[1].trim());
+      if (parsed && typeof parsed === "object") {
+        const j = parsed as Record<string, unknown>;
+        const t = j["@type"];
+        if (t === "Person" || (Array.isArray(t) && t.includes("Person"))) {
+          return j;
+        }
+      }
+    } catch {
+      // malformed block — keep scanning the next one
+    }
+  }
+  if (/"@type"\s*:\s*"Person"/.test(html)) return { regexOnly: true };
+  return null;
 }
 
 /** og:title looks like "Name (@user) • Instagram photos and videos" */
@@ -189,7 +232,7 @@ function fullNameFromOgTitle(title: string, username: string): string {
 /* ------------------------------------------------------------------ */
 
 type Probe =
-  | { kind: "found"; profile: IgProfile; rich: boolean }
+  | { kind: "found"; profile: IgProfile; rich: boolean; via: string }
   | { kind: "not_found" }
   | { kind: "blocked"; rich?: boolean }
   | { kind: "inconclusive" };
@@ -227,21 +270,32 @@ function profileFromWebShape(
   user: Record<string, unknown>,
   fallbackName: string
 ): IgProfile {
-  const edgeFollowers = user.edge_followed_by as { count?: number } | undefined;
-  const edgeFollowing = user.edge_follow as { count?: number } | undefined;
-  const edgePosts = user.edge_owner_to_timeline_media as { count?: number } | undefined;
+  // The web/xdt payloads exist in snake_case and (rarely) camelCase — read
+  // both so an avatar or count is never silently dropped.
+  const edgeFollowers = (user.edge_followed_by ?? user.edgeFollowedBy) as
+    | { count?: number }
+    | undefined;
+  const edgeFollowing = (user.edge_follow ?? user.edgeFollow) as
+    | { count?: number }
+    | undefined;
+  const edgePosts = (user.edge_owner_to_timeline_media ??
+    user.edgeOwnerToTimelineMedia) as { count?: number } | undefined;
   return {
     username: String(user.username ?? fallbackName),
-    fullName: String(user.full_name ?? ""),
+    fullName: String(user.full_name ?? user.fullName ?? ""),
     biography: String(user.biography ?? ""),
     avatar: cleanAvatar(
-      (user.profile_pic_url_hd as string) || (user.profile_pic_url as string) || null
+      (user.profile_pic_url_hd as string) ||
+        (user.profile_pic_url as string) ||
+        (user.profilePicUrlHD as string) ||
+        (user.profilePicUrl as string) ||
+        null
     ),
-    isPrivate: Boolean(user.is_private),
-    isVerified: Boolean(user.is_verified),
-    followers: edgeFollowers?.count ?? 0,
-    following: edgeFollowing?.count ?? 0,
-    posts: edgePosts?.count ?? 0,
+    isPrivate: Boolean(user.is_private ?? user.isPrivate),
+    isVerified: Boolean(user.is_verified ?? user.isVerified),
+    followers: edgeFollowers?.count ?? num(user.follower_count ?? user.followerCount),
+    following: edgeFollowing?.count ?? num(user.following_count ?? user.followingCount),
+    posts: edgePosts?.count ?? num(user.media_count ?? user.mediaCount),
     externalUrl: (user.external_url as string) || null,
     category: (user.category_name as string) || null,
   };
@@ -260,9 +314,9 @@ function profileFromV1Shape(
     ),
     isPrivate: Boolean(user.is_private),
     isVerified: Boolean(user.is_verified),
-    followers: num(user.follower_count),
-    following: num(user.following_count),
-    posts: num(user.media_count),
+    followers: num(user.follower_count ?? user.followerCount),
+    following: num(user.following_count ?? user.followingCount),
+    posts: num(user.media_count ?? user.mediaCount),
     externalUrl: (user.external_url as string) || null,
     category: (user.category as string) || (user.category_name as string) || null,
   };
@@ -272,18 +326,32 @@ function profileFromSearchShape(
   user: Record<string, unknown>,
   fallbackName: string
 ): IgProfile {
+  // fbsearch answers come in two flavours: the v1 mobile shape (snake_case:
+  // profile_pic_url, follower_count) and the xdt GraphQL shape (camelCase:
+  // profilePicUrl, followerCount). Accept both — reading only one flavour is
+  // exactly what produced "avatar missing, all counters zero".
+  const searchFollowers = (user.edge_followed_by ?? user.edgeFollowedBy) as
+    | { count?: number }
+    | undefined;
   return {
     username: String(user.username ?? fallbackName),
-    fullName: String(user.full_name ?? ""),
-    biography: "",
-    avatar: cleanAvatar((user.profile_pic_url as string) || null),
-    isPrivate: Boolean(user.is_private),
-    isVerified: Boolean(user.is_verified),
-    followers: num(user.follower_count),
-    following: 0,
-    posts: 0,
-    externalUrl: null,
-    category: null,
+    fullName: String(user.full_name ?? user.fullName ?? ""),
+    biography: String(user.biography ?? ""),
+    avatar: cleanAvatar(
+      (user.profile_pic_url_hd as string) ||
+        (user.profile_pic_url as string) ||
+        (user.profilePicUrlHD as string) ||
+        (user.profilePicUrl as string) ||
+        null
+    ),
+    isPrivate: Boolean(user.is_private ?? user.isPrivate),
+    isVerified: Boolean(user.is_verified ?? user.isVerified),
+    followers:
+      searchFollowers?.count ?? num(user.follower_count ?? user.followerCount),
+    following: num(user.following_count ?? user.followingCount),
+    posts: num(user.media_count ?? user.mediaCount),
+    externalUrl: (user.external_url as string) || null,
+    category: (user.category_name as string) || (user.category as string) || null,
   };
 }
 
@@ -317,7 +385,12 @@ async function probeWebProfileInfo(
       const data = body?.data as { user?: Record<string, unknown> } | undefined;
       if (data?.user) {
         const profile = profileFromWebShape(data.user, username);
-        return { kind: "found", profile, rich: profileRichness(profile) >= 4 };
+        return {
+          kind: "found",
+          profile,
+          rich: profileRichness(profile) >= 4,
+          via: host.startsWith("www") ? "wpi:www" : "wpi:i.instagram",
+        };
       }
       return { kind: "not_found" };
     }
@@ -362,7 +435,12 @@ async function probeUsernameInfo(
       const user = body?.user as Record<string, unknown> | undefined;
       if (user && user.pk) {
         const profile = profileFromV1Shape(user, username);
-        return { kind: "found", profile, rich: profileRichness(profile) >= 4 };
+        return {
+          kind: "found",
+          profile,
+          rich: profileRichness(profile) >= 4,
+          via: "usernameinfo",
+        };
       }
       return { kind: "blocked", rich: false };
     }
@@ -431,7 +509,12 @@ async function probeFbSearch(
     );
     if (exact) {
       const profile = profileFromSearchShape(exact, username);
-      return { kind: "found", profile, rich: profileRichness(profile) >= 4 };
+      return {
+        kind: "found",
+        profile,
+        rich: profileRichness(profile) >= 4,
+        via: `fbsearch-${style}`,
+      };
     }
     return { kind: "not_found" };
   } catch {
@@ -461,14 +544,38 @@ function profileFromHtmlEvidence(
   const ogUserMatch = AT_USER_PATTERN.exec(combined);
   const ogUser = ogUserMatch ? ogUserMatch[1].toLowerCase() : null;
 
-  // Evidence A: follower pattern naming the exact requested user.
+  // Parse the schema.org Person block ONCE and derive every field it can
+  // offer. Evidence A (below) enriches itself with these; Evidence C trusts
+  // them as the primary source. The block is only usable when it names the
+  // requested user (or names nobody, i.e. regex-only mode).
+  const ld = parseLdPerson(html);
+  const ldAlt = ld ? String(ld.alternateName ?? "").replace(/^@+/, "").toLowerCase() : "";
+  const ldMatches = ld !== null && (ldAlt === "" || ldAlt === username.toLowerCase());
+  const ldImage =
+    ldMatches && ld
+      ? typeof ld.image === "string"
+        ? ld.image
+        : Array.isArray(ld.image) && typeof ld.image[0] === "string"
+          ? ld.image[0]
+          : null
+      : null;
+  const ldDesc =
+    ldMatches && ld && typeof ld.description === "string" ? ld.description : "";
+  const ldBio =
+    ldDesc && !/Followers/i.test(ldDesc) && ldDesc.length < 400 ? ldDesc : "";
+  const ldName = ldMatches && ld && typeof ld.name === "string" ? ld.name : "";
+
+  // Evidence A: follower pattern naming the exact requested user. When the
+  // page carries no (@user) mention at all the counts still describe THIS
+  // profile page — Instagram only renders the "N Followers, M Following,
+  // K Posts" triplet on real profile pages, never on login/error walls.
   const fp = FOLLOWER_PATTERN.exec(ogDesc);
-  if (fp && ogUser === username.toLowerCase()) {
+  if (fp && (ogUser === username.toLowerCase() || ogUser === null)) {
     const profile: IgProfile = {
       username,
-      fullName: fullNameFromOgTitle(ogTitle, username),
-      biography: "",
-      avatar: cleanAvatar(ogImage),
+      fullName: fullNameFromOgTitle(ogTitle, username) || ldName,
+      biography: ldBio,
+      avatar: cleanAvatar(ldImage) ?? cleanAvatar(ogImage),
       isPrivate: false,
       isVerified: /\(verified\)|\bVerified\b/.test(ogTitle) || /verified/.test(ogDesc),
       followers: parseSocialNum(fp[1]),
@@ -477,7 +584,12 @@ function profileFromHtmlEvidence(
       externalUrl: null,
       category: null,
     };
-    return { kind: "found", profile, rich: profileRichness(profile) >= 4 };
+    return {
+      kind: "found",
+      profile,
+      rich: profileRichness(profile) >= 4,
+      via: "html-ogcounts",
+    };
   }
 
   // Evidence A2: embedded profile JSON (older shells) naming the exact user.
@@ -491,20 +603,30 @@ function profileFromHtmlEvidence(
       `"full_name"\\s*:\\s*"([^"]{0,80})"`
     ).exec(html);
     const picM = /"profile_pic_url(?:_hd)?"\s*:\s*"([^"]+)"/.exec(html);
+    const efFollowing = /"edge_follow"\s*:\s*\{\s*"count"\s*:\s*(\d+)/.exec(html);
+    const ePosts =
+      /"edge_owner_to_timeline_media"\s*:\s*\{\s*"count"\s*:\s*(\d+)/.exec(html) ??
+      /"media_count"\s*:\s*(\d+)/.exec(html);
+    const bioM = /"biography"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(html);
     const profile: IgProfile = {
       username,
       fullName: fullNameM ? fullNameM[1] : "",
-      biography: "",
+      biography: bioM ? unescapeJsonString(bioM[1]) : "",
       avatar: cleanAvatar(picM ? picM[1] : null),
       isPrivate: /"is_private"\s*:\s*true/.test(html),
       isVerified: /"is_verified"\s*:\s*true/.test(html),
       followers: Number(efb[1]),
-      following: 0,
-      posts: 0,
+      following: efFollowing ? Number(efFollowing[1]) : 0,
+      posts: ePosts ? Number(ePosts[1]) : 0,
       externalUrl: null,
       category: null,
     };
-    return { kind: "found", profile, rich: profileRichness(profile) >= 4 };
+    return {
+      kind: "found",
+      profile,
+      rich: profileRichness(profile) >= 4,
+      via: "html-embedded-json",
+    };
   }
 
   // Evidence B: a real (non-placeholder) og:image — only Instagram renders
@@ -523,28 +645,45 @@ function profileFromHtmlEvidence(
       externalUrl: null,
       category: null,
     };
-    return { kind: "found", profile, rich: profileRichness(profile) >= 4 };
+    return {
+      kind: "found",
+      profile,
+      rich: profileRichness(profile) >= 4,
+      via: "html-ogimage",
+    };
   }
 
-  // Evidence C: schema.org Person data naming the exact user.
-  if (/"@type"\s*:\s*"Person"/.test(html)) {
-    const altM = /"alternateName"\s*:\s*"?@?([A-Za-z0-9._]{1,30})"?/.exec(html);
-    if (altM && altM[1].toLowerCase() === username.toLowerCase()) {
+  // Evidence C: schema.org Person data naming the exact user. The parsed
+  // block (see above) provides name/bio/image; og:description counts are
+  // combined when they exist (they describe the very same profile page).
+  if (ld) {
+    const altRegex = /"alternateName"\s*:\s*"?@?([A-Za-z0-9._]{1,30})"?/.exec(html);
+    const alt = ldAlt || (altRegex ? altRegex[1].toLowerCase() : "");
+    if (alt === username.toLowerCase()) {
       const nameM = /"@type"\s*:\s*"Person"[\s\S]{0,400}?"name"\s*:\s*"([^"]{0,80})"/.exec(html);
+      const fpLd = FOLLOWER_PATTERN.exec(ogDesc);
       const profile: IgProfile = {
         username,
-        fullName: nameM ? nameM[1] : "",
-        biography: "",
-        avatar: null,
+        fullName:
+          ldName ||
+          (nameM ? nameM[1] : "") ||
+          fullNameFromOgTitle(ogTitle, username),
+        biography: ldBio,
+        avatar: cleanAvatar(ldImage) ?? cleanAvatar(ogImage),
         isPrivate: false,
         isVerified: false,
-        followers: 0,
-        following: 0,
-        posts: 0,
+        followers: fpLd ? parseSocialNum(fpLd[1]) : 0,
+        following: fpLd ? parseSocialNum(fpLd[2]) : 0,
+        posts: fpLd ? parseSocialNum(fpLd[3]) : 0,
         externalUrl: null,
         category: null,
       };
-      return { kind: "found", profile, rich: profileRichness(profile) >= 4 };
+      return {
+        kind: "found",
+        profile,
+        rich: profileRichness(profile) >= 4,
+        via: "html-ldjson",
+      };
     }
   }
 
@@ -579,14 +718,70 @@ async function probeHtml(username: string, budgetMs: number): Promise<Probe> {
 }
 
 /* ------------------------------------------------------------------ */
-/* Strategies 7-8: public CORS proxies (GET only — never a negative    */
-/* verdict; only an explicit found is trusted from them)               */
+/* Strategies 7-11: renderer + public CORS proxies (positive-only —    */
+/* never a negative verdict; only an explicit found is trusted)        */
 /* ------------------------------------------------------------------ */
 
+/**
+ * r.jina.ai renders the Instagram page with a headless browser from Jina's
+ * own IP pool — a completely different vantage point from Netlify's edge.
+ * Its markdown only counts as evidence when the "N Followers, M Following,
+ * K Posts" pattern is present, so walls and error pages never become
+ * positives.
+ */
+async function probeViaJina(username: string, budgetMs: number): Promise<Probe> {
+  const t = timeout(budgetMs);
+  try {
+    const res = await fetch(
+      `https://r.jina.ai/https://www.instagram.com/${encodeURIComponent(username)}/`,
+      {
+        headers: { Accept: "text/plain", "User-Agent": CHROME_UA },
+        signal: t.signal,
+      }
+    );
+    if (!res.ok) return { kind: "blocked", rich: false };
+    const text = await res.text();
+    const fp = FOLLOWER_PATTERN.exec(text);
+    if (!fp) return { kind: "blocked", rich: false };
+    const ogUserM = AT_USER_PATTERN.exec(text);
+    const ogUser = ogUserM ? ogUserM[1].toLowerCase() : null;
+    if (ogUser && ogUser !== username.toLowerCase()) {
+      return { kind: "not_found" };
+    }
+    // The first image link in the rendered markdown is usually the avatar.
+    const mdIdx = text.indexOf("Markdown Content:");
+    const head = text.slice(mdIdx >= 0 ? mdIdx : 0, (mdIdx >= 0 ? mdIdx : 0) + 900);
+    const imgM = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/.exec(head);
+    const profile: IgProfile = {
+      username,
+      fullName: fullNameFromOgTitle(text.slice(0, 300), username),
+      biography: "",
+      avatar: imgM ? cleanAvatar(imgM[1]) : null,
+      isPrivate: /private account/i.test(text),
+      isVerified: /\bverified\b/i.test(text.slice(0, 400)),
+      followers: parseSocialNum(fp[1]),
+      following: parseSocialNum(fp[2]),
+      posts: parseSocialNum(fp[3]),
+      externalUrl: null,
+      category: null,
+    };
+    return {
+      kind: "found",
+      profile,
+      rich: profileRichness(profile) >= 4,
+      via: "jina",
+    };
+  } catch {
+    return { kind: "inconclusive" };
+  } finally {
+    t.done();
+  }
+}
+
 async function probeViaProxy(
-  proxyBase:
-    | "https://api.allorigins.win/raw?url="
-    | "https://api.codetabs.com/v1/proxy?quest=",
+  name: string,
+  proxyBase: string,
+  unwrap: boolean,
   username: string,
   budgetMs: number
 ): Promise<Probe> {
@@ -599,10 +794,31 @@ async function probeViaProxy(
     });
     if (!res.ok || !isJson(res)) return { kind: "blocked", rich: false };
     const body = await readJson(res);
-    const data = body?.data as { user?: Record<string, unknown> } | undefined;
+    if (!body) return { kind: "blocked", rich: false };
+    let data: { user?: Record<string, unknown> } | undefined;
+    if (unwrap) {
+      // allorigins /get wraps the upstream response in { contents: "..." }
+      const contents = typeof body.contents === "string" ? body.contents : null;
+      if (!contents) return { kind: "blocked", rich: false };
+      try {
+        const inner = JSON.parse(contents) as {
+          data?: { user?: Record<string, unknown> };
+        };
+        data = inner.data;
+      } catch {
+        return { kind: "blocked", rich: false };
+      }
+    } else {
+      data = body.data as { user?: Record<string, unknown> } | undefined;
+    }
     if (data?.user) {
       const profile = profileFromWebShape(data.user, username);
-      return { kind: "found", profile, rich: profileRichness(profile) >= 4 };
+      return {
+        kind: "found",
+        profile,
+        rich: profileRichness(profile) >= 4,
+        via: `proxy:${name}`,
+      };
     }
     return { kind: "blocked", rich: false };
   } catch {
@@ -622,6 +838,7 @@ async function lookup(username: string): Promise<Probe> {
   const budget = () => GLOBAL_BUDGET_MS - (Date.now() - started);
   let best: IgProfile | null = null;
   let bestScore = 0;
+  let bestVia = "unknown";
 
   const consider = (p: Probe): Probe | null => {
     if (p.kind === "found") {
@@ -630,6 +847,7 @@ async function lookup(username: string): Promise<Probe> {
       if (!best || score > bestScore) {
         best = p.profile;
         bestScore = score;
+        bestVia = p.via;
       }
     }
     return null;
@@ -670,18 +888,30 @@ async function lookup(username: string): Promise<Probe> {
     if (final) return final;
   }
 
-  // 7-8: public proxies as the last net (positive-only).
-  for (const proxyBase of [
-    "https://api.allorigins.win/raw?url=",
-    "https://api.codetabs.com/v1/proxy?quest=",
-  ] as const) {
-    if (budget() <= 1800) break;
-    const p = await probeViaProxy(proxyBase, username, budget());
+  // 7: r.jina.ai — renders from Jina's own IP pool (positive-only).
+  if (budget() > 1800) {
+    const p = await probeViaJina(username, budget());
     const final = consider(p);
     if (final) return final;
   }
 
-  if (best) return { kind: "found", profile: best, rich: false };
+  // 8-11: public proxies as the last net (positive-only). The /get variant
+  // of allorigins wraps the payload in JSON and is sometimes more reliable
+  // than the raw one; corsproxy.io adds another independent egress IP.
+  const proxies: Array<[string, string, boolean]> = [
+    ["allorigins", "https://api.allorigins.win/raw?url=", false],
+    ["codetabs", "https://api.codetabs.com/v1/proxy?quest=", false],
+    ["allorigins-get", "https://api.allorigins.win/get?url=", true],
+    ["corsproxy", "https://corsproxy.io/?url=", false],
+  ];
+  for (const [name, base, unwrap] of proxies) {
+    if (budget() <= 1800) break;
+    const p = await probeViaProxy(name, base, unwrap, username, budget());
+    const final = consider(p);
+    if (final) return final;
+  }
+
+  if (best) return { kind: "found", profile: best, rich: false, via: bestVia };
   return { kind: "blocked", rich: false };
 }
 
@@ -718,23 +948,34 @@ export default async function handler(req: Request): Promise<Response> {
     );
   }
 
+  // The diagnostic key unlocks a fresh=1 bypass used to verify the live
+  // engine end-to-end without cache interference.
+  const isDiag = url.searchParams.get("key") === "aib-diag-2026";
+  const fresh = isDiag && url.searchParams.get("fresh") === "1";
+
   const cacheKey = username.toLowerCase();
-  const cached = getCached(cacheKey);
-  if (cached) {
-    return json(cached, cached.status === "rate_limited" ? 503 : 200);
+  if (!fresh) {
+    const cached = getCached(cacheKey);
+    if (cached) {
+      return json(cached, cached.status === "rate_limited" ? 503 : 200);
+    }
   }
 
   const probe = await lookup(username);
 
   if (probe.kind === "found") {
-    const payload: CachedPayload = { status: "found", profile: probe.profile };
-    setCached(cacheKey, payload);
+    const payload: CachedPayload = {
+      status: "found",
+      profile: probe.profile,
+      via: probe.via,
+    };
+    if (!fresh) setCached(cacheKey, payload);
     return json(payload, 200);
   }
 
   if (probe.kind === "not_found") {
     const payload: CachedPayload = { status: "not_found" };
-    setCached(cacheKey, payload);
+    if (!fresh) setCached(cacheKey, payload);
     return json(payload, 200);
   }
 
@@ -743,7 +984,7 @@ export default async function handler(req: Request): Promise<Response> {
       status: "rate_limited",
       message: RATE_LIMITED_MESSAGE,
     };
-    setCached(cacheKey, payload);
+    if (!fresh) setCached(cacheKey, payload);
     return json(payload, 503);
   }
 

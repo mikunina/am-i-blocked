@@ -1,10 +1,12 @@
 /**
- * Temporary diagnostic edge function (key-gated) — v2.
- * Runs every lookup strategy from the edge POP's IP and reports raw results,
- * PLUS deep HTML evidence signals (og:title, og:description, username
- * mentions, embedded JSON markers) so the evidence rules can be tuned
- * precisely for what datacenter shells actually serve.
- * Usage: /api/debug-ig?username=<u>&key=aib-diag-2026
+ * Temporary diagnostic edge function (key-gated) — v3.
+ * Two modes:
+ *   ?mode=lookup  → calls the REAL /api/check engine end-to-end (fresh=1,
+ *                   no cache) and reports the verdict + profile + winning
+ *                   strategy ("via"). Use this to verify what users get.
+ *   default       → runs every strategy raw from the edge POP's IP and
+ *                   reports status/body/HTML evidence signals.
+ * Usage: /api/debug-ig?username=<u>&key=aib-diag-2026[&mode=lookup]
  */
 
 const IG_APP_ID = "936619743392459";
@@ -78,6 +80,27 @@ function analyzeHtml(html: string, username: string, report: ProbeReport) {
     if (c > 0) markers[marker] = c;
   }
   report.markers = markers;
+  const flags: string[] = [];
+  if (
+    report.ogDesc &&
+    /([\d,.]+\s*[KMBkmb]?)\s*[Ff]ollowers?,\s*[\d,.]+\s*[KMBkmb]?\s*[Ff]ollowing/.test(report.ogDesc)
+  ) {
+    flags.push("ogdesc-counts");
+  }
+  try {
+    const ldRe = /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+    let lm: RegExpExecArray | null;
+    while ((lm = ldRe.exec(html))) {
+      const j = JSON.parse(lm[1].trim());
+      if (j && typeof j === "object" && (j as Record<string, unknown>)["@type"] === "Person") {
+        flags.push("ldjson-parse-ok");
+        break;
+      }
+    }
+  } catch {
+    // parse failed — the flag stays absent
+  }
+  if (flags.length) report.flags = [...(report.flags ?? []), ...flags];
 }
 
 async function timedFetch(
@@ -134,6 +157,43 @@ export default async function handler(req: Request): Promise<Response> {
     .replace(/^https?:\/\/(www\.)?instagram\.com\//i, "")
     .replace(/[?#\/].*$/, "");
   const u = rawUsername || "instagram";
+
+  // mode=lookup — exercise the production engine end-to-end (with the diag
+  // key so /api/check skips its cache for this request).
+  if (url.searchParams.get("mode") === "lookup") {
+    const t0 = Date.now();
+    let status: number | string = "error";
+    let body: unknown = null;
+    try {
+      const res = await fetch(
+        `${url.origin}/api/check?username=${encodeURIComponent(u)}&key=${DIAG_KEY}&fresh=1`,
+        { headers: { Accept: "application/json" } }
+      );
+      status = res.status;
+      const text = await res.text();
+      try {
+        body = JSON.parse(text);
+      } catch {
+        body = text.slice(0, 800);
+      }
+    } catch (e) {
+      body = String(e).slice(0, 300);
+    }
+    return new Response(
+      JSON.stringify(
+        { username: u, mode: "lookup", status, ms: Date.now() - t0, body },
+        null,
+        2
+      ),
+      {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      }
+    );
+  }
 
   const started = Date.now();
 
@@ -209,6 +269,15 @@ export default async function handler(req: Request): Promise<Response> {
     }),
     timedFetch("p2", `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}`, {
       headers: { Accept: "application/json" },
+    }),
+    timedFetch("p3", `https://api.allorigins.win/get?url=${encodeURIComponent(target)}`, {
+      headers: { Accept: "application/json" },
+    }),
+    timedFetch("p4", `https://corsproxy.io/?url=${encodeURIComponent(target)}`, {
+      headers: { Accept: "application/json" },
+    }),
+    timedFetch("j1", `https://r.jina.ai/https://www.instagram.com/${encodeURIComponent(u)}/`, {
+      headers: { Accept: "text/plain", "User-Agent": CHROME_UA },
     }),
   ]);
 
